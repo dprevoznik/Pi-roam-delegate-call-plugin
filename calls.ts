@@ -1,10 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { bland } from "./bland.ts";
+import { bland, dispatchFingerprint } from "./bland.ts";
 import { type Field, validateFields } from "./extract.ts";
 import { type Approval, consumeApproval } from "./grants.ts";
+import { hash, journal } from "./history.ts";
 import { type Limits, validateLimits } from "./limits.ts";
+import { assertRecipient, validatePrivacy } from "./protection.ts";
 
 type Profile = {
 	description: string;
@@ -62,16 +64,30 @@ function profile(c: Config, name: string) {
 	return p;
 }
 export async function config(): Promise<Config & { apiKey: string }> {
-	let c: Config;
+	let code = "config_unreadable";
 	try {
-		c = JSON.parse(await readFile(join(homedir(), ".config", "relay-calls", "config.json"), "utf8"));
-	} catch {
-		throw Error(setup);
+		const raw = await readFile(join(homedir(), ".config", "relay-calls", "config.json"), "utf8");
+		code = "config_json";
+		const c: Config = JSON.parse(raw);
+		code = "config_provider";
+		requireBland(c);
+		code = "config_profiles";
+		for (const name of Object.keys(profiles(c))) profile(c, name);
+		code = "config_limits";
+		validateLimits(c.limits);
+		code = "config_key";
+		return { limits: c.limits, provider: c.provider, profiles: c.profiles, apiKey: credentials(c) };
+	} catch (error) {
+		if (code === "config_unreadable" && (error as NodeJS.ErrnoException).code === "ENOENT") code = "config_missing";
+		// Never propagate filesystem or parser details.
+		const message =
+			code === "config_provider"
+				? 'Set provider to "bland".'
+				: code === "config_key"
+					? "Connect Bland or set RELAY_BLAND_API_KEY on the worker."
+					: setup;
+		throw Object.assign(Error(message), { code });
 	}
-	requireBland(c);
-	for (const name of Object.keys(profiles(c))) profile(c, name);
-	validateLimits(c.limits);
-	return { limits: c.limits, provider: c.provider, profiles: c.profiles, apiKey: credentials(c) };
 }
 export function client(c: Config, request = fetch, home = homedir(), chat?: (a: Approval) => Promise<boolean>) {
 	requireBland(c);
@@ -94,6 +110,7 @@ export function client(c: Config, request = fetch, home = homedir(), chat?: (a: 
 			name,
 			to: destination,
 			fields = [],
+			purpose,
 			task,
 			requestId,
 		}: {
@@ -102,6 +119,7 @@ export function client(c: Config, request = fetch, home = homedir(), chat?: (a: 
 			task: string;
 			requestId: string;
 			fields?: Field[];
+			purpose?: "notification" | "inquiry";
 		}) {
 			const p = profile(c, name);
 			const to = destination === "owner" ? p.owner : destination;
@@ -117,16 +135,10 @@ export function client(c: Config, request = fetch, home = homedir(), chat?: (a: 
 			const once = !p.allowed.includes(to);
 			validateFields(fields);
 			validateLimits(c.limits);
-			if (once) {
-				if (fields.length) throw Error("One-time approvals do not allow extraction fields.");
-				const a = { name, to, task, requestId };
-				try {
-					await consumeApproval(home, a);
-				} catch (error) {
-					if (!chat || !(await chat(a))) throw error;
-				}
-			}
-			return service().dispatch({
+			if (purpose !== undefined && purpose !== "notification" && purpose !== "inquiry")
+				throw Error("Invalid call purpose.");
+			validatePrivacy(task, fields);
+			const dispatch = {
 				name,
 				to,
 				task,
@@ -136,7 +148,34 @@ export function client(c: Config, request = fetch, home = homedir(), chat?: (a: 
 				once,
 				fields,
 				limits: c.limits,
+				purpose,
+			};
+			if (once && fields.length) throw Error("One-time approvals do not allow extraction fields.");
+			// This lookup grants no permission to dial. Return only a completed, scoped exact match.
+			const prior = await journal(home).lookup(hash(name, requestId), dispatchFingerprint(dispatch), {
+				name,
+				allowed: p.allowed,
 			});
+			if (prior) return { callId: prior, state: "accepted" };
+			await assertRecipient(home, to);
+			if (once) {
+				const a: Approval = {
+					name,
+					to,
+					task,
+					requestId,
+					from: p.from,
+					minutes: Math.floor((p.maxDurationMs ?? 180000) / 60000),
+					centsPerMinute: c.limits?.centsPerMinute,
+					purpose,
+				};
+				try {
+					await consumeApproval(home, a);
+				} catch (error) {
+					if (!chat || !(await chat(a))) throw error;
+				}
+			}
+			return service().dispatch(dispatch);
 		},
 		async cancel({ name, callId }: { name: string; callId: string }) {
 			const p = profile(c, name);

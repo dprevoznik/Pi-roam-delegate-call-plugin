@@ -43,15 +43,15 @@ export async function login({
 		throw new Error("Use a private configuration directory owned by your account.");
 	if (lstatSync(file, { throwIfNoEntry: false })) throw new Error(`Not overwriting ${file}.`);
 	chmodSync(dir, 0o700);
-	function save(apiKey: string, from?: string) {
+	async function save(apiKey: string, from?: string) {
+		await bland(apiKey, request).verify();
 		const personal = { owner, allowed: [owner], description: "Inquiries and notifications", from: from ?? undefined };
 		const config = { provider: "bland", apiKey, profiles: { personal } };
 		writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx", mode: 0o600 });
 	}
 	if (manual !== undefined) {
 		if (!/^[!-~]+$/.test(manual)) throw Error("Invalid key");
-		await bland(manual, request).verify();
-		save(manual);
+		await save(manual);
 		return;
 	}
 	async function post(path: string, body: Record<string, string>, timeout = 15000) {
@@ -107,7 +107,7 @@ export async function login({
 			(from != null && (typeof from !== "string" || !phone.test(from) || from === owner))
 		)
 			throw new Error("Invalid Bland approval.");
-		save(apiKey, from);
+		await save(apiKey, from);
 		return;
 	}
 	throw new DeviceLoginError();

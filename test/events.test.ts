@@ -110,3 +110,20 @@ it("does not deliver to a closed or replaced harness", async () => {
 	assert.equal(h.inputs.length, 0);
 	assert.equal(open.inputs.length, 0);
 });
+
+it("handles terminal queue states and stops promptly when structured analysis arrives", async () => {
+	for (const state of ["complete", "pre_queue_error", "queue_error", "call_error", "complete_error"]) {
+		const h = harness();
+		let polls = 0;
+		const notify = watchers(
+			BACKGROUND_CONTEXT,
+			() => h,
+			async () => ({ state, summary: "", analysisState: ++polls === 1 ? "pending" : "ready" }),
+			tick,
+		);
+		notify(api, call);
+		await settle();
+		assert.equal(polls, 2);
+		assert.match(h.inputs[0]?.[1].text ?? "", /call ended/);
+	}
+});

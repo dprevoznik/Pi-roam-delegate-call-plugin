@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -63,21 +63,12 @@ export async function reserveLimits(home: string, key: string, minutes: number, 
 				CREATE INDEX IF NOT EXISTS by_hour ON reservations(hour);
 			`);
 			const hour = new Date().toISOString().slice(0, 13);
-			const usage = db
-				.prepare(`
-					SELECT count(*) FILTER (WHERE hour = ?) AS hourly,
-						count(*) FILTER (WHERE hour >= ?) AS daily,
-						coalesce(sum(minutes) FILTER (WHERE hour >= ?), 0) AS dayMinutes,
-						coalesce(sum(minutes), 0) AS monthMinutes
-					FROM reservations WHERE hour >= ? AND hour <= ?
-				`)
-				.get(hour, hour.slice(0, 10), hour.slice(0, 10), hour.slice(0, 7), hour);
-			if (!usage || Object.values(usage).some((value) => !Number.isSafeInteger(value))) throw Error();
-			const day = Number(usage.dayMinutes) + minutes;
-			const month = Number(usage.monthMinutes) + minutes;
+			const usage = totals(db, hour);
+			const day = usage.dayMinutes + minutes;
+			const month = usage.monthMinutes + minutes;
 			if (
-				Number(usage.hourly) >= maxCallsPerHour ||
-				Number(usage.daily) >= maxCallsPerDay ||
+				usage.hourly >= maxCallsPerHour ||
+				usage.daily >= maxCallsPerDay ||
 				day > maxMinutesPerDay ||
 				month > maxMinutesPerMonth
 			)
@@ -102,4 +93,55 @@ export async function reserveLimits(home: string, key: string, minutes: number, 
 		if (error instanceof LimitExceeded) throw error;
 		throw Error("Could not reserve local call limits.");
 	}
+}
+
+function totals(db: DatabaseSync, hour: string) {
+	const usage = db
+		.prepare(`
+			SELECT count(*) FILTER (WHERE hour = ?) AS hourly,
+				count(*) FILTER (WHERE hour >= ?) AS daily,
+				coalesce(sum(minutes) FILTER (WHERE hour >= ?), 0) AS dayMinutes,
+				coalesce(sum(minutes), 0) AS monthMinutes
+			FROM reservations WHERE hour >= ? AND hour <= ?
+		`)
+		.get(hour, hour.slice(0, 10), hour.slice(0, 10), hour.slice(0, 7), hour);
+	if (!usage || Object.values(usage).some((value) => !Number.isSafeInteger(value))) throw Error();
+	return {
+		hourly: Number(usage.hourly),
+		daily: Number(usage.daily),
+		dayMinutes: Number(usage.dayMinutes),
+		monthMinutes: Number(usage.monthMinutes),
+	};
+}
+
+export async function usage(home: string, limits: Limits = {}) {
+	validateLimits(limits);
+	const file = join(home, ".local", "state", "relay-calls", "limits.sqlite");
+	let counts = { daily: 0, dayMinutes: 0, monthMinutes: 0 };
+	try {
+		const exists = await stat(file).catch((e) => {
+			if (e.code !== "ENOENT") throw e;
+			return undefined;
+		});
+		if (exists) {
+			const db = new DatabaseSync(file, { readOnly: true, timeout: 2000 });
+			try {
+				// A denied first attempt rolls back table creation as well.
+				if (db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get())
+					counts = totals(db, new Date().toISOString().slice(0, 13));
+			} finally {
+				db.close();
+			}
+		}
+	} catch {
+		throw Error("Could not read local call limits.");
+	}
+	const { daily: callsToday, dayMinutes: minutesToday, monthMinutes: minutesMonth } = counts;
+	return {
+		callsToday,
+		minutesToday,
+		minutesMonth,
+		remainingMinutesToday: Math.max(0, (limits.maxMinutesPerDay ?? defaults.maxMinutesPerDay) - minutesToday),
+		remainingMinutesMonth: Math.max(0, (limits.maxMinutesPerMonth ?? defaults.maxMinutesPerMonth) - minutesMonth),
+	};
 }

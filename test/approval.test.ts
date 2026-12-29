@@ -65,7 +65,38 @@ it("creates nothing on cancellation or invalid destination", async (t) => {
 
 it("rejects common credential and payment patterns before review", async (t) => {
 	const { grant, dir } = await fixture(t);
-	for (const task of ["Share my PIN 1234", "API_KEY=example", "Read 4111 1111 1111 1111"])
+	for (const task of [
+		"Ask for the bank account balance",
+		"Report my date of birth",
+		"Share my PIN 1234",
+		"API_KEY=example",
+		"Read 4111 1111 1111 1111",
+	])
 		await assert.rejects(grant("approve", undefined, task), /Invalid/);
 	await assert.rejects(stat(dir), { code: "ENOENT" });
+});
+it("reviews and binds effective caller, minutes, rate and purpose", async (t) => {
+	const { home } = await fixture(t);
+	const settings = { from: "+12025550102", minutes: 4, centsPerMinute: 12, purpose: "inquiry" as const };
+	const replies = ["personal", "+12025550101", "Ask when they close.", "approve"];
+	let review = "";
+	const args = await promptApproval(
+		home,
+		async (text) => {
+			review = text;
+			return replies.shift() ?? assert.fail();
+		},
+		() => settings,
+	);
+	assert.ok(args);
+	assert.match(review, /\+12025550102.*4 min.*inquiry.*12 cents.*48 cents/);
+	const approved = { ...args, ...settings };
+	for (const change of [
+		{ from: "+12025550103" },
+		{ minutes: 3 },
+		{ centsPerMinute: 13 },
+		{ purpose: "notification" as const },
+	])
+		await assert.rejects(consumeApproval(home, { ...approved, ...change }), /not permitted/);
+	await consumeApproval(home, approved);
 });

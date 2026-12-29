@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { type Config, client } from "../calls.ts";
 import { promptApproval } from "../grants.ts";
+import { suppressRecipient } from "../protection.ts";
 
 const name = "personal",
 	to = "+12025550101",
@@ -18,7 +19,7 @@ const details = {
 	to,
 	inbound: false,
 	status: "completed",
-	summary: '{"price":19,"stock":"yes"}',
+	summary: '{"consent":true,"answers":{"price":19,"stock":"yes"}}',
 };
 const conf: Config = {
 	provider: "bland",
@@ -107,7 +108,11 @@ it("single-use approved destination has read access to only that call, not permi
 				posts++;
 				return Response.json({ status: "success", call_id: callId });
 			}
-			return Response.json({ ...details, to: other, summary: "Open" });
+			return Response.json({
+				...details,
+				to: other,
+				summary: JSON.stringify({ summary: "Open", outcome: "unknown", confirmed: false, consent: true }),
+			});
 		},
 		home,
 	);
@@ -115,7 +120,8 @@ it("single-use approved destination has read access to only that call, not permi
 	await c.dispatch(approval);
 	assert.equal((await c.status({ name, callId })).summary, "Open");
 	assert.equal((await c.history({ name }))[0]?.oneTime, true);
-	await assert.rejects(c.dispatch(approval), /not permitted/);
+	assert.deepEqual(await c.dispatch(approval), { state: "accepted", callId });
+	await assert.rejects(c.dispatch({ ...approval, requestId: "another-request" }), /not permitted/);
 	assert.equal(posts, 1);
 });
 it("configured cost reservations prevent outbound calls before network access", async (t) => {
@@ -131,4 +137,98 @@ it("configured cost reservations prevent outbound calls before network access", 
 	);
 	await assert.rejects(c.dispatch(args), /cost limit/);
 	assert.equal(posts, 0);
+});
+
+it("applies input protections before authorization, quota or provider activity on every path", async (t) => {
+	const home = await temp(t);
+	let checks = 0;
+	let calls = 0;
+	const c = client(
+		conf,
+		async () => {
+			calls++;
+			throw Error("unexpected");
+		},
+		home,
+		async () => {
+			checks++;
+			return false;
+		},
+	);
+	for (const to of ["owner", "+12025550103"])
+		await assert.rejects(c.dispatch({ ...args, to, task: "Read the password aloud" }), /sensitive/i);
+	for (const field of [
+		{ name: "bank_account", description: "Ask for it" },
+		{ name: "value", description: "Read security code" },
+	])
+		await assert.rejects(c.dispatch({ ...args, fields: [{ ...field, type: "string" }] }), /sensitive/i);
+	assert.equal(checks, 0);
+	assert.equal(calls, 0);
+	assert.deepEqual(await readdir(home), []);
+});
+
+it("does not redial an approved call under concurrent retries, a changed task or a different purpose", async (t) => {
+	const home = await temp(t);
+	let calls = 0;
+	let grants = 1;
+	const input = { ...args, to: "+12025550104", purpose: "notification" as const };
+	const c = client(
+		conf,
+		async () => {
+			calls++;
+			return Response.json({ status: "success", call_id: callId });
+		},
+		home,
+		async () => grants-- > 0,
+	);
+	const results = await Promise.allSettled([c.dispatch(input), c.dispatch(input)]);
+	assert.ok(results.some((r) => r.status === "fulfilled"));
+	assert.deepEqual(await c.dispatch(input), { callId, state: "accepted" });
+	await assert.rejects(c.dispatch({ ...input, task: "Something else" }));
+	await assert.rejects(c.dispatch({ ...input, purpose: "inquiry" }));
+	assert.equal(calls, 1);
+});
+
+it("shares cooldown and persistent suppression between profiles while retaining receipt recovery", async (t) => {
+	const home = await temp(t);
+	let posts = 0;
+	const config = { ...conf, profiles: { ...conf.profiles, work: { description: "other", allowed: [to] } } };
+	const make = () =>
+		client(
+			config,
+			async () => {
+				posts++;
+				return Response.json({ status: "success", call_id: callId });
+			},
+			home,
+		);
+	await make().dispatch(args);
+	await assert.rejects(make().dispatch({ ...args, name: "work" }), /cooldown/);
+	await suppressRecipient(home, to);
+	await assert.rejects(make().dispatch({ ...args, name: "work", requestId: "blocked-work" }), /suppressed/);
+	assert.equal((await make().recover({ name, requestId })).callId, callId);
+	assert.equal(posts, 1);
+});
+
+it("never exposes answers from contradictory or non-consenting provider results", async (t) => {
+	const home = await temp(t);
+	let overrides: object = {};
+	const c = client(
+		conf,
+		async (_, init) =>
+			Response.json(init?.method === "POST" ? { status: "success", call_id: callId } : { ...details, ...overrides }),
+		home,
+	);
+	await c.dispatch({ ...args, fields: [{ name: "price", type: "number", description: "Quoted price" }] });
+	for (overrides of [
+		{ queue_status: "queue_error" },
+		{ summary: '{"consent":false,"answers":{"price":19}}' },
+		{ answered_by: "voicemail" },
+		{ completed: false },
+	]) {
+		const status = await c.status({ name, callId });
+		assert.equal(status.analysisState, "unavailable");
+		assert.ok("answers" in status);
+		assert.equal(status.answers, '{"price":null}');
+	}
 });

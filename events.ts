@@ -3,25 +3,13 @@ import { type Context, contribute, withAbortSignal } from "@earendil-works/pi-ro
 import { type ConversationKey, conversationKey } from "@earendil-works/pi-roam/v1/harness";
 import type { ToolExecutionApi } from "@earendil-works/pi-roam/v1/worker";
 import { type OpenHarness, SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
+import { terminalState } from "./bland.ts";
 import { client, config } from "./calls.ts";
 import { callsPlugin } from "./plugin.ts";
 
 type Call = { name: string; callId: string };
 type Notify = (api: Pick<ToolExecutionApi, "conversationId">, call: Call) => boolean;
 type Destination = Pick<OpenHarness, "closing" | "submit">;
-const terminal = new Set([
-	"completed",
-	"ended",
-	"failed",
-	"busy",
-	"no-answer",
-	"canceled",
-	"cancelled",
-	"stopped",
-	"error",
-	"not_connected",
-]);
-
 // Worker-local only. The dispatch context ends when the tool returns; use the
 // contribution's lifetime instead. Never keep a tool API, task or key in a timer.
 export function register(host: Parameters<typeof contribute>[0]): Notify {
@@ -63,7 +51,7 @@ export function register(host: Parameters<typeof contribute>[0]): Notify {
 export function watchers(
 	ctx: Context,
 	destination: (key: ConversationKey) => Destination | undefined,
-	status: (call: Call) => Promise<{ state: string; summary: string }>,
+	status: (call: Call) => Promise<{ state: string; summary: string; analysisState?: string }>,
 	wait: () => Promise<void> = () => sleep(15000, undefined, { ref: false, signal: ctx.abortSignal }),
 ): Notify {
 	const pending = new Set<string>();
@@ -89,8 +77,11 @@ export function watchers(
 				try {
 					const result = await status({ name, callId });
 					errors = 0;
-					ended ||= terminal.has(result.state.toLowerCase());
-					if (ended && (result.summary.trim() || grace-- === 0)) break;
+					ended ||= terminalState(result.state.toLowerCase());
+					const ready = result.analysisState
+						? ["ready", "unavailable"].includes(result.analysisState)
+						: !!result.summary.trim();
+					if (ended && (ready || grace-- === 0)) break;
 				} catch {
 					if (++errors >= 3) break;
 				}

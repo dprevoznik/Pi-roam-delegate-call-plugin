@@ -16,6 +16,7 @@ export default defineFacet((_host, self) => {
 			check: { label: messages.message("check") },
 			profiles: { label: messages.message("profiles") },
 			dispatch: { label: messages.message("dispatch") },
+			usage: { label: messages.message("usage") },
 			history: { label: messages.message("history") },
 			recover: { label: messages.message("recover") },
 			cancel: { label: messages.message("cancel") },

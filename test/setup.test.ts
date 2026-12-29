@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { connectBland } from "../setup.ts";
+import { connectBland, disconnect, pairChat } from "../setup.ts";
 
 const to = "+12025550101";
 function fixture(t: TestContext, ...answers: string[]) {
@@ -78,5 +78,58 @@ it("--check verifies only via GET /me without a TTY and redacts failed checks", 
 		const output = result.stdout + result.stderr;
 		assert.match(output, active ? /verified/i : /connectivity/i);
 		assert.ok(!output.includes("fake-key") && !output.includes(to));
+	}
+});
+it("pairing is optional, exclusive, private and fresh after disconnect; clears unused grants but retains history", async (t) => {
+	const fingerprint = "a".repeat(64);
+	const f = fixture(t, "", fingerprint, "pair", fingerprint, "pair", "cancel", "disconnect", fingerprint, "pair");
+	mkdirSync(f.dir, { recursive: true, mode: 0o700 });
+	const create = () => writeFileSync(f.file, JSON.stringify({ provider: "bland" }));
+	create();
+	const pairing = join(f.dir, "chat-approver");
+	const pair = () => pairChat(f.dir, f.ask);
+	assert.equal(await pair(), false);
+	assert.ok(!existsSync(pairing));
+	assert.ok(await pair());
+	const read = () => JSON.parse(readFileSync(pairing, "utf8"));
+	const first = read();
+	assert.equal(first.fingerprint, fingerprint);
+	assert.equal(statSync(pairing).mode & 0o777, 0o600);
+	await assert.rejects(pair(), { code: "EEXIST" });
+	const state = join(f.home, ".local", "state", "relay-calls");
+	const grant = join(state, "approvals", "b".repeat(64));
+	mkdirSync(join(state, "approvals"), { recursive: true, mode: 0o700 });
+	writeFileSync(grant, "");
+	writeFileSync(join(state, "history"), "retained");
+	assert.equal(await disconnect(f.home, f.ask), false);
+	assert.ok([pairing, grant, f.file].every(existsSync));
+	assert.ok(await disconnect(f.home, f.ask));
+	assert.ok(![pairing, grant, f.file].some(existsSync));
+	assert.ok(existsSync(join(state, "history")));
+	create();
+	await pair();
+	assert.notEqual(read().generation, first.generation);
+});
+it("check distinguishes missing, malformed and invalid local settings without disclosing data", (t) => {
+	const f = fixture(t);
+	mkdirSync(f.dir, { recursive: true });
+	const valid = { provider: "bland", profiles: { personal: { allowed: [to], description: "fake-key" } } };
+	for (const [code, raw] of Object.entries({
+		missing: "",
+		json: "fake-key",
+		provider: "{}",
+		profiles: '{"provider":"bland"}',
+		limits: JSON.stringify({ ...valid, limits: { unknown: 2 } }),
+		key: JSON.stringify(valid),
+	})) {
+		if (raw) writeFileSync(f.file, raw);
+		const result = spawnSync(
+			process.execPath,
+			["--import", "data:text/javascript,globalThis.fetch=()=>process.exit(42)", "setup.ts", "--check"],
+			{ env: { HOME: f.home }, encoding: "utf8" },
+		);
+		assert.equal(result.status, 1);
+		assert.ok(result.stderr.includes(`config_${code}:`), result.stderr);
+		assert.doesNotMatch(result.stderr, /fake-key|1202555/);
 	}
 });

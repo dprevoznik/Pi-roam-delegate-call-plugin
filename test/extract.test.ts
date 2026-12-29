@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { extractionBody, extractionQuery, extractResult, type Field, validateFields } from "../extract.ts";
+import {
+	extractAnalysis,
+	extractionBody,
+	extractionQuery,
+	extractResult,
+	type Field,
+	readSummary,
+	validateFields,
+} from "../extract.ts";
 
 const hours: Field = { name: "hours", type: "string", description: "Opening hours" };
 const fields: Field[] = [
@@ -74,4 +82,53 @@ it("only allows redacted descriptions when reading receipts", () => {
 	assert.throws(() => extractionBody(receipt));
 	assert.equal(extractResult({ summary: '{"hours":"9-5"}' }, receipt), '{"hours":"9-5"}');
 	assert.throws(() => extractResult({}, [{ ...hours, name: "__proto__", description: "" }]));
+});
+
+it("distinguishes pending, malformed and explicit all-null answers, filters contact data", () => {
+	const read = (summary: unknown) => extractAnalysis({ summary }, fields);
+	assert.equal(read(null).analysisState, "pending");
+	for (const bad of ["prose", "{}", '{"hours":"9"}', JSON.stringify({ ...empty, open: 1 })])
+		assert.equal(read(bad).analysisState, "invalid");
+	assert.equal(read(JSON.stringify(empty)).analysisState, "ready");
+	assert.deepEqual(
+		JSON.parse(read(JSON.stringify({ ...empty, hours: "test@example.com", price: 2025550101 })).answers),
+		empty,
+	);
+});
+
+it("validates structured summary evidence strictly", () => {
+	const ok = { summary: "Open today", outcome: "reported_success", consent: true, confirmed: true };
+	for (const change of [
+		{ confirmed: false },
+		{ confirmed: "true" },
+		{ consent: false },
+		{ summary: " " },
+		{ outcome: "success" },
+		{ unknown: 1 },
+	]) {
+		const result = readSummary(JSON.stringify({ ...ok, ...change }));
+		assert.equal(result.analysisState, "invalid");
+		assert.equal(result.outcome, "unknown");
+	}
+	assert.equal(readSummary(JSON.stringify({ ...ok, summary: "Call +12025550101" })).summary, "[redacted]");
+});
+
+it("withholds answers without explicit consent in new receipts and retains legacy parsing", () => {
+	const answers = { hours: "9-5", price: 12, open: true };
+	for (const consent of [false, null, undefined, "yes"]) {
+		const summary = JSON.stringify({ answers, consent });
+		assert.deepEqual(JSON.parse(extractAnalysis({ summary }, fields, true).answers), empty);
+	}
+	assert.deepEqual(
+		JSON.parse(extractAnalysis({ summary: JSON.stringify({ answers, consent: true }) }, fields, true).answers),
+		answers,
+	);
+	assert.equal(readSummary("Open today", true).analysisState, "invalid");
+	assert.equal(readSummary("Open today").summary, "Open today");
+	for (const consent of [false, true])
+		assert.equal(
+			readSummary(JSON.stringify({ consent, outcome: "declined", confirmed: false, summary: "An answer" }), true)
+				.summary,
+			"",
+		);
 });

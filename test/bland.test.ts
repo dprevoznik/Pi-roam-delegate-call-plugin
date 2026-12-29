@@ -3,7 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { bland } from "../bland.ts";
+import { bland, DispatchUncertain, dispatchFingerprint } from "../bland.ts";
+import { hash } from "../history.ts";
 
 const to = "+12025550101",
 	from = "+12025550102",
@@ -68,7 +69,7 @@ it("never redials after ambiguous failure", async (t) => {
 		},
 		await temp(t),
 	);
-	await assert.rejects(c.dispatch(args), /unconfirmed/);
+	await assert.rejects(c.dispatch(args), DispatchUncertain);
 	await assert.rejects(c.dispatch(args), /reserved/);
 	assert.equal(count, 1);
 });
@@ -80,7 +81,7 @@ it("requires local and provider ownership for status and stop; limits output", a
 		inbound: false,
 		status: "completed",
 		answered_by: "human",
-		summary: "Open",
+		summary: JSON.stringify({ summary: "Open", outcome: "unknown", confirmed: false, consent: true }),
 		transcripts: ["private"],
 	};
 	let overrides: object = {};
@@ -109,11 +110,117 @@ it("requires local and provider ownership for status and stop; limits output", a
 	overrides = {};
 	assert.deepEqual(await c.status(lookup), {
 		state: "completed",
-		reason: "human",
+		reason: "",
+		answeredBy: "human",
+		analysisState: "ready",
 		summary: "Open",
 		outcome: "unknown",
 	});
 	overrides = { status: "unknown", queue_status: "started" };
 	assert.deepEqual(await c.cancel(lookup), { state: "stopped" });
 	assert.deepEqual(paths.slice(-2), [`GET /v1/calls/${callId}`, `POST /v1/calls/${callId}/stop`]);
+});
+
+it("keeps legacy fingerprints and binds purpose to the request", () => {
+	const fields = [{ name: "open", type: "boolean" as const, description: "Open?" }];
+	assert.equal(dispatchFingerprint(args), hash(to, args.task, undefined, 180000));
+	assert.equal(dispatchFingerprint({ ...args, fields }), hash(to, args.task, undefined, 180000, fields));
+	assert.notEqual(
+		dispatchFingerprint({ ...args, fields, purpose: "notification" }),
+		dispatchFingerprint({ ...args, fields, purpose: "inquiry" }),
+	);
+});
+
+it("discloses transcription, limits the purpose and releases preflight denials", async (t) => {
+	const requests: string[] = [];
+	const c = bland(
+		"fake",
+		async (_, init) => {
+			requests.push(String(init?.body));
+			return Response.json(queued);
+		},
+		await temp(t),
+	);
+	const input = { ...args, purpose: "notification" as const, task: "Tell the recipient the event has ended" };
+	await assert.rejects(c.dispatch({ ...input, limits: { maxMinutesPerDay: 1 } }), /limit/);
+	await c.dispatch(input);
+	await assert.rejects(c.dispatch({ ...input, purpose: "inquiry" }), /reserved/);
+	const second = { ...input, requestId: "second" };
+	await assert.rejects(c.dispatch(second), /cooldown/);
+	await assert.rejects(c.dispatch(second), /cooldown/);
+	assert.equal(requests.length, 1);
+	const body = JSON.parse(requests[0]);
+	assert.match(body.first_sentence, /AI assistant.*message.*transcribed.*OK to continue/);
+	assert.match(body.task, /confirm the intended recipient.*acknowledgment/);
+	assert.match(body.task, /Laughter.*After clear permission.*only if welcome/);
+	assert.match(body.summary_prompt, /reported_success/);
+});
+
+it("requires consistent structured evidence, not hangup, prose or queue completion", async (t) => {
+	const success = { summary: "Open today", consent: true, confirmed: true, outcome: "reported_success" };
+	let overrides: object = {};
+	const c = bland(
+		"fake",
+		async (_, init) =>
+			Response.json(
+				init?.method === "POST"
+					? queued
+					: {
+							to,
+							call_id: callId,
+							metadata: { relay_profile: "home" },
+							inbound: false,
+							status: "completed",
+							answered_by: "human",
+							summary: JSON.stringify(success),
+							...overrides,
+						},
+			),
+		await temp(t),
+	);
+	await c.dispatch(args);
+	const read = (values: object) => {
+		overrides = values;
+		return c.status(lookup);
+	};
+	assert.equal((await read({})).outcome, "reported_success");
+	for (const outcome of ["declined", "reported_incomplete"]) {
+		assert.equal(
+			(await read({ summary: JSON.stringify({ ...success, outcome, confirmed: false }) })).outcome,
+			outcome,
+		);
+	}
+	for (const values of [
+		{ summary: "reported_success" },
+		{ answered_by: "unknown" },
+		{ completed: false },
+		{ status: "started" },
+		{ queue_status: "complete_error" },
+		{ summary: JSON.stringify({ ...success, consent: false }) },
+	])
+		assert.equal((await read(values)).outcome, "unknown");
+	for (const values of [
+		{ status: "busy" },
+		{ answered_by: "voicemail" },
+		{ answered_by: "no-answer" },
+		{ status: "unknown", queue_status: "queue_error" },
+	]) {
+		const result = await read(values);
+		assert.equal(result.outcome, "reported_failure");
+		assert.equal(result.analysisState, "unavailable");
+		assert.equal(result.summary, "");
+	}
+	assert.equal((await read({ status: "unknown", queue_status: "started", completed: true })).state, "completed");
+	assert.equal((await read({ status: "unknown", queue_status: "complete", completed: false })).state, "unknown");
+	assert.equal(
+		(await read({ summary: JSON.stringify({ ...success, summary: "Email test@example.com" }) })).summary,
+		"[redacted]",
+	);
+	for (const overrides of [
+		{ summary: "Email test@example.com" },
+		{ queue_status: "queue_error" },
+		{ completed: false },
+		{ summary: JSON.stringify({ ...success, outcome: "declined", confirmed: false, consent: false }) },
+	])
+		assert.equal((await read(overrides)).summary, "");
 });

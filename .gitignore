@@ -9,3 +9,5 @@ config.json
 *.tgz
 *.log
 .DS_Store
+
+chat-approver
