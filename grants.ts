@@ -1,0 +1,78 @@
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, unlink, writeFile } from "node:fs/promises";
+
+import { join } from "node:path";
+
+type Approval = { name: string; to: string; task: string; requestId: string };
+const ttl = 5 * 60_000;
+const directory = (home: string) => join(home, ".local", "state", "relay-calls", "approvals");
+// Catch common mistakes before echoing the review. Free text still needs human review.
+const sensitive =
+	/\b(?:pass(?:word|code)s?|pins?|otp|cvv|ssn|secrets?|credentials?|tokens?|bearer|api[ _-]?key|verification code|private key|sk-\w+|ghp_\w+|(?:\d[ -]?){13,19})\b/i;
+function file(home: string, { name, to, task, requestId }: Approval) {
+	if (
+		typeof name !== "string" ||
+		!name.trim() ||
+		!/^\P{Cc}{1,80}$/u.test(name) ||
+		typeof to !== "string" ||
+		!/^\+[1-9]\d{7,14}$/.test(to) ||
+		typeof task !== "string" ||
+		!task.trim() ||
+		task.length > 1500 ||
+		/[{}\p{Cc}]/u.test(task) ||
+		sensitive.test(name) ||
+		sensitive.test(task) ||
+		typeof requestId !== "string" ||
+		!/^[-\w]{8,80}$/.test(requestId)
+	)
+		throw Error("Invalid approval inputs.");
+	return join(
+		directory(home),
+		createHash("sha256")
+			.update(JSON.stringify([name, to, task, requestId]))
+			.digest("hex"),
+	);
+}
+
+async function checkDirectory(home: string) {
+	const dir = await lstat(directory(home));
+	if (!dir.isDirectory() || dir.mode & 0o077) throw Error("Private approval directory required.");
+}
+
+export async function consumeApproval(home: string, args: Approval): Promise<void> {
+	try {
+		const path = file(home, args);
+		await checkDirectory(home);
+		const entry = await lstat(path);
+		if (entry.isFile() && !(entry.mode & 0o077) && entry.size === 0) {
+			// Only the winner of unlink may proceed. Expired matches are discarded too.
+			await unlink(path);
+			const age = Date.now() - Math.floor(entry.mtimeMs);
+			if (age >= 0 && age < ttl) return;
+		}
+	} catch {
+		/* Never expose paths or distinguish missing from inaccessible grants. */
+	}
+	throw Error("Destination not permitted. A matching unexpired one-time approval is required.");
+}
+
+// Local CLI workflow only. No grant operation is registered with the worker.
+export async function promptApproval(home: string, ask: (prompt: string) => Promise<string>) {
+	const args = {
+		name: await ask("Exact profile name: "),
+		to: await ask("Destination (+country code and number): "),
+		task: await ask("Exact single-line task (no secrets, payment details or braces): "),
+		requestId: randomUUID(),
+	};
+	const path = file(home, args);
+	if (
+		(await ask(
+			`Authorize ONE paid AI call within five minutes?\n${JSON.stringify(args, null, 2)}\nType approve to confirm: `,
+		)) !== "approve"
+	)
+		return;
+	await mkdir(directory(home), { recursive: true, mode: 0o700 });
+	await checkDirectory(home);
+	await writeFile(path, "", { flag: "wx", mode: 0o600 });
+	return args;
+}

@@ -1,0 +1,11 @@
+node_modules/
+
+config.json
+.env
+
+.env.*
+*.sqlite*
+*.tar.gz
+*.tgz
+*.log
+.DS_Store
