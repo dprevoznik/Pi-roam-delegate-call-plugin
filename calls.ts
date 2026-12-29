@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { bland } from "./bland.ts";
 import { type Field, validateFields } from "./extract.ts";
-import { consumeApproval } from "./grants.ts";
+import { type Approval, consumeApproval } from "./grants.ts";
 import { type Limits, validateLimits } from "./limits.ts";
 
 type Profile = {
@@ -73,7 +73,7 @@ export async function config(): Promise<Config & { apiKey: string }> {
 	validateLimits(c.limits);
 	return { limits: c.limits, provider: c.provider, profiles: c.profiles, apiKey: credentials(c) };
 }
-export function client(c: Config, request = fetch, home = homedir()) {
+export function client(c: Config, request = fetch, home = homedir(), chat?: (a: Approval) => Promise<boolean>) {
 	requireBland(c);
 	const service = () => bland(credentials(c), request, home);
 	return {
@@ -119,7 +119,12 @@ export function client(c: Config, request = fetch, home = homedir()) {
 			validateLimits(c.limits);
 			if (once) {
 				if (fields.length) throw Error("One-time approvals do not allow extraction fields.");
-				await consumeApproval(home, { name, to, task, requestId });
+				const a = { name, to, task, requestId };
+				try {
+					await consumeApproval(home, a);
+				} catch (error) {
+					if (!chat || !(await chat(a))) throw error;
+				}
 			}
 			return service().dispatch({
 				name,

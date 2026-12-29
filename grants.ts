@@ -3,13 +3,13 @@ import { lstat, mkdir, unlink, writeFile } from "node:fs/promises";
 
 import { join } from "node:path";
 
-type Approval = { name: string; to: string; task: string; requestId: string };
+export type Approval = { name: string; to: string; task: string; requestId: string };
 const ttl = 5 * 60_000;
 const directory = (home: string) => join(home, ".local", "state", "relay-calls", "approvals");
 // Catch common mistakes before echoing the review. Free text still needs human review.
 const sensitive =
 	/\b(?:pass(?:word|code)s?|pins?|otp|cvv|ssn|secrets?|credentials?|tokens?|bearer|api[ _-]?key|verification code|private key|sk-\w+|ghp_\w+|(?:\d[ -]?){13,19})\b/i;
-function file(home: string, { name, to, task, requestId }: Approval) {
+export function validateApproval({ name, to, task, requestId }: Approval) {
 	if (
 		typeof name !== "string" ||
 		!name.trim() ||
@@ -26,6 +26,10 @@ function file(home: string, { name, to, task, requestId }: Approval) {
 		!/^[-\w]{8,80}$/.test(requestId)
 	)
 		throw Error("Invalid approval inputs.");
+}
+function file(home: string, args: Approval) {
+	validateApproval(args);
+	const { name, to, task, requestId } = args;
 	return join(
 		directory(home),
 		createHash("sha256")

@@ -40,7 +40,7 @@ No `npm install` required. Enter your own consenting phone number in internation
 
 Ask Pi: “Check delegate-call without dialing.” Once verified, explicitly authorize one test: “Call the configured owner once with a test greeting. Ask whether the audio is clear. Notify this conversation when it ends.” The `owner` alias resolves locally to the configured number, not whoever is chatting. A completed call is not proof that a task succeeded.
 
-**New destination?** In a trusted terminal, personally run `node approval.ts`. Review a specific number and single-line task, then give the printed dispatch arguments to Pi. The approval expires in five minutes, works once and never changes the allowlist. Do not ask an agent to grant itself permission. [Approval details](approval.md).
+**New destination?** [Pair your Pi account once](approval.md) with `node setup.ts --chat`. Then review the paid-call preview in your private chat and reply **Approve**. It works once, expires in five minutes and never changes the allowlist. Prefer not to pair? Run `node approval.ts` yourself for a single call.
 
 ## Tools for agents
 

@@ -1,5 +1,5 @@
 // Run `node setup.ts` in a trusted terminal on the worker, not in chat.
-import { lstatSync, readFileSync, unlinkSync } from "node:fs";
+import { lstatSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -51,8 +51,8 @@ async function main() {
 		console.log(result.next);
 		return;
 	}
-	if (!["", "--bland", "--key", "--disconnect"].includes(mode))
-		throw new SetupError("Usage: node setup.ts [--bland | --key | --check | --disconnect]");
+	if (!["", "--bland", "--key", "--chat", "--disconnect"].includes(mode))
+		throw new SetupError("Usage: node setup.ts [--bland | --key | --check | --chat | --disconnect]");
 	const { stdin, stdout } = process;
 	if (!stdin.isTTY || !stdout.isTTY)
 		throw new SetupError("Run node setup.ts in an interactive terminal on the worker.");
@@ -79,6 +79,34 @@ async function main() {
 	};
 	try {
 		const path = join(homedir(), ".config", "relay-calls", "config.json");
+		const pairing = join(homedir(), ".config", "relay-calls", "chat-approver");
+		if (mode === "--chat") {
+			if (!lstatSync(path, { throwIfNoEntry: false })?.isFile())
+				throw new SetupError("Configure Bland first with node setup.ts.");
+			if (lstatSync(pairing, { throwIfNoEntry: false })) {
+				if ((await ask("Disable chat approvals for this worker? Type disable: ")) === "disable") {
+					unlinkSync(pairing);
+					console.log("Chat approvals disabled.");
+				} else console.log("Cancelled.");
+				return;
+			}
+			const fingerprint = (
+				await ask(
+					"Ask Pi in your own chat for your delegate-call pairing fingerprint. Paste those 64 hex characters here: ",
+				)
+			).trim();
+			if (!/^[a-f0-9]{64}$/.test(fingerprint)) throw new SetupError("Invalid fingerprint. No changes made.");
+			if (
+				(await ask("Allow this Pi person to approve paid calls to new numbers on this worker? Type pair: ")) !==
+				"pair"
+			) {
+				console.log("Cancelled.");
+				return;
+			}
+			writeFileSync(pairing, fingerprint, { flag: "wx", mode: 0o600 });
+			console.log("Chat approvals enabled. No call placed.");
+			return;
+		}
 		if (mode === "--disconnect") {
 			const info = lstatSync(path, { throwIfNoEntry: false });
 			if (!info?.isFile()) throw new SetupError("No regular configuration file to remove.");
@@ -88,6 +116,7 @@ async function main() {
 				"Delete the entire local Bland configuration, including custom profiles? This does not revoke keys or cancel a plan. Type disconnect: ",
 			);
 			if (reply.trim() === "disconnect") {
+				rmSync(pairing, { force: true });
 				unlinkSync(path);
 				console.log("Local config removed. Revoke the key in Bland Settings > API Keys. Check Billing separately.");
 			} else console.log("Cancelled.");

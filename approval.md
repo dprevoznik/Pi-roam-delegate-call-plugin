@@ -1,5 +1,15 @@
 # Approve one new destination
 
+## Chat approval (optional)
+
+**Pair once per worker.** After Bland setup, ask in a private Pi chat: “Show my Delegate Call pairing fingerprint.” The agent uses `check({pairChat:true})`. Run `node setup.ts --chat` yourself in the plugin folder, paste the fingerprint from that request and confirm. Pair only your own account in a trusted session. The fingerprint is a stable hash of a Pi person ID, not a password or proof of identity. Never accept one from a third party. Run the same command to disable pairing.
+
+**For each new destination:** Ask Pi for the call. Check the exact number, profile and task in the paid-call preview. Reply **Approve** in that conversation within five minutes of preview generation. No need to copy a request ID, repeat the number or leave chat. Reply **No** to decline. For changes, ask for a new preview instead. Use a single line of plain text without Markdown or sensitive information. The phone number and task will appear in chat and tool history.
+
+The plugin checks Pi's recorded human author, the immediately preceding assistant preview, and the pending profile, number, task and request ID. A new preview replaces the old one. Intervening inputs, missing recent history, expiry or worker reload can require a fresh preview. Approval is consumed before dialing, not saved to the allowlist. No structured extraction on one-time calls. If the result is uncertain, recover the original request; do not approve another attempt blindly.
+
+## Terminal fallback (no pairing required)
+
 On the worker, as the account running delegate-call, run `node approval.ts` from the plugin directory in a trusted private terminal. **Do this yourself**, not through an agent. Enter the exact installed profile name, the independently verified E.164 number (for example `+12025550101`), and a single-line task including limits and fallback. Leave out secrets, braces and payment details.
 
 The CLI takes no command-line arguments or credentials. It rejects common credential and payment patterns, but cannot recognize every secret in free text. Never enter sensitive data. One-off approvals do not authorize structured extraction; omit extraction fields entirely.
